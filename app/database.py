@@ -60,6 +60,32 @@ CREATE TABLE IF NOT EXISTS runs (
     UNIQUE (page_id, run_no)
 );
 
+-- 各印次“开印时”的正文快照：勘误区间一律以该次实印正文定位，
+-- 后续勘误增删文字也不改变旧印次快照。旧库升级时由 init_db 用 pages.body 回填。
+CREATE TABLE IF NOT EXISTS run_texts (
+    run_id     INTEGER PRIMARY KEY REFERENCES runs(run_id),
+    body       TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 勘误确认记录：区间坐标锚定 run_no 那次实印正文（Unicode 码位，从 0 起，
+-- 含空白，左闭右开 [start_idx,end_idx)，非空）；replacement 可为空串（删除）。
+CREATE TABLE IF NOT EXISTS errata (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    page_id          TEXT NOT NULL REFERENCES pages(page_id),
+    run_no           INTEGER NOT NULL,
+    run_id           INTEGER REFERENCES runs(run_id),
+    seq              INTEGER NOT NULL,           -- 同一退样印次内的确认顺序
+    start_idx        INTEGER NOT NULL CHECK (start_idx >= 0),
+    end_idx          INTEGER NOT NULL CHECK (end_idx > start_idx),
+    replacement      TEXT NOT NULL DEFAULT '',
+    original_slice   TEXT NOT NULL,              -- 锚定正文里被替换的原片段（审计/冲突提示）
+    synthesized_body TEXT NOT NULL,              -- 本笔确认后合成的待印稿
+    adjustment       TEXT NOT NULL DEFAULT '{}', -- 本次领还明细 JSON：{drawn,returned,delta}
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (page_id, run_no, seq)
+);
+
 -- 流水审计：旧回报不动当前版、不重复归字，全靠这里可追溯
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,4 +113,15 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # 旧库迁移：基线版从不更新 pages.body，故旧印次开印正文即当时的 pages.body；
+    # 仅回填尚无快照的印次（新库的新印次由 service._open_run 写入快照）。
+    conn.execute(
+        """
+        INSERT INTO run_texts(run_id, body)
+        SELECT r.run_id, p.body
+        FROM runs r
+        JOIN pages p ON p.page_id = r.page_id
+        WHERE NOT EXISTS (SELECT 1 FROM run_texts t WHERE t.run_id = r.run_id)
+        """
+    )
     conn.commit()

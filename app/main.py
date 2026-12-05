@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from . import service
 from .database import connect, init_db
-from .schemas import InspectionIn, PageIn, PrintedIn, SortsIn
+from .schemas import ErrataIn, ErrataPageIn, InspectionIn, PageIn, PrintedIn, SortsIn
 from .service import DomainError
 
 DB_PATH = os.environ.get("PRINT_DB_PATH", "/data/printshop.db")
@@ -49,10 +49,14 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="版房活字排印调度",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "模拟活字版房排印：锁版一次领齐活字、重字按出现次数领，"
             "并发不超领；印成抽检、退样重印（有版用原版、拆过重领、缺字则等）。\n\n"
+            "勘误：退样校样可逐笔确认勘误，区间锚定该印次实印正文的 Unicode 码位"
+            "（含空白、左闭右开），前笔增删不移动后笔坐标；重叠冲突拒收，"
+            "留版页按改后需字与现版用字差额当场领还、缺字整笔回滚，"
+            "拆版页只更新正文与需字、重印按新稿领字。`/runs` 带各印次开印正文。\n\n"
             f"当前拆版归字时机：**{RETURN_POLICY}**（环境变量 RETURN_SORTS_ON 可切换）。"
         ),
         lifespan=lifespan,
@@ -113,9 +117,44 @@ def create_app() -> FastAPI:
         """退样页请印重印，另开印次；有版用原版，拆过重新领字，缺字 409 等待。"""
         return service.request_reprint(conn, page_id)
 
+    @app.post("/errata", tags=["勘误"])
+    def confirm_errata(payload: ErrataIn, conn=Depends(get_db)) -> dict[str, Any]:
+        """确认一笔勘误。
+
+        只受理最近一次已退样且尚未开新印次的校样；区间坐标锚定该印次实印正文
+        （Unicode 码位从 0 起、含空白、左闭右开且非空），替换文字可空。
+        与已确认区间重叠 → 409 并列出冲突；留版页差额领还缺字 → 409 回缺字表，
+        整笔退回、库内一切不改。成功回包含合成正文与本次实际领还各字枚数。
+        """
+        return service.confirm_errata(
+            conn, payload.page_id, payload.run_no,
+            payload.start, payload.end, payload.replacement,
+        )
+
+    @app.post("/pages/{page_id}/errata", tags=["勘误"])
+    def confirm_page_errata(page_id: str, payload: ErrataPageIn, conn=Depends(get_db)) -> dict[str, Any]:
+        """勘误确认的页内嵌套写法：页号在路径，body 为 `{run_no,start,end,replacement?}`。
+
+        与 `POST /errata` 完全同一领域逻辑与事务保证。
+        """
+        return service.confirm_errata(
+            conn, page_id, payload.run_no,
+            payload.start, payload.end, payload.replacement,
+        )
+
+    @app.get("/errata/current", tags=["勘误"])
+    def current_errata(conn=Depends(get_db)) -> dict[str, Any]:
+        """当前可受理勘误的校样（页号/印次/实印正文/已确认笔数）；无则 eligible=null。"""
+        return service.current_errata_proof(conn)
+
+    @app.get("/errata", tags=["查询"])
+    def list_errata(page_id: str | None = None, conn=Depends(get_db)) -> list[dict[str, Any]]:
+        """已确认勘误记录（含原片段、合成稿、本次领还明细），可按页过滤。"""
+        return service.list_errata(conn, page_id)
+
     @app.get("/runs", tags=["查询"])
     def runs(page_id: str | None = None, conn=Depends(get_db)) -> list[dict[str, Any]]:
-        """印次清单，可按页过滤。"""
+        """印次清单，可按页过滤；每条带该印次开印时定格的正文 body（旧库印次已回填）。"""
         return service.list_runs(conn, page_id)
 
     @app.get("/events", tags=["查询"])
